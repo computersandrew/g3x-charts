@@ -1,0 +1,119 @@
+name: Charts
+
+# Turns the FAA's approach plates and sectionals into files for the plugin and
+# puts them in a release, with a list of them in catalog.tsv. The FAA changes plates every 28 days and sectionals
+# every 56, always on a Thursday. An edition that catalog.tsv has is not made again.
+on:
+  schedule:
+    - cron: "20 10 * * 4,5"
+  workflow_dispatch:
+    inputs:
+      states:
+        description: "Only these states' plates, such as FL,GA (for a trial)"
+        default: ""
+      sectionals:
+        description: "Only these sectionals, such as Miami|Jacksonville (for a trial)"
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency: charts
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  STATES: ${{ inputs.states }}
+  SECTIONALS: ${{ inputs.sectionals }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Look for a new edition
+        id: edition
+        run: |
+          python3 tools/editions.py plates > edition.txt
+          tag="plates-$(head -1 edition.txt)${STATES:+-trial}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -n "$STATES" ] || ! grep -qsF "$(printf '\t%s\t' "$tag")" catalog.tsv; then echo "new=yes" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Get the FAA's files
+        if: steps.edition.outputs.new
+        run: |
+          mkdir pdfs
+          curl -fsS --retry 5 -m 600 -o metafile.xml "$(sed -n 2p edition.txt)"
+          # One at a time, because both the zip and its contents need room.
+          for zip in $(tail -n +3 edition.txt); do
+            curl -fsS --retry 5 -m 1800 -o part.zip "$zip"
+            # The FAA's zips have backslashes in them; unzip copes, but answers 1.
+            unzip -q -o part.zip -d pdfs || [ $? -eq 1 ]
+            rm part.zip
+          done
+          df -h .
+
+      - name: Make the chart files
+        if: steps.edition.outputs.new
+        run: |
+          pip install --quiet -r tools/requirements.txt
+          python3 tools/plates.py --metafile metafile.xml --pdfs pdfs --out packs --states "$STATES"
+
+      - name: Put them in a release
+        if: steps.edition.outputs.new
+        run: tools/release.sh "${{ steps.edition.outputs.tag }}" "Approach plates, FAA cycle $(head -1 edition.txt)"
+
+      - name: Tell the plugin about them
+        if: steps.edition.outputs.new && !env.STATES
+        run: tools/publish_catalog.sh "${{ steps.edition.outputs.tag }}"
+
+  sectionals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Look for a new edition
+        id: edition
+        run: |
+          curl -fsSL --retry 5 -m 120 -A "Mozilla/5.0" -o page.html \
+            https://www.faa.gov/air_traffic/flight_info/aeronav/digital_products/vfr/
+          python3 tools/editions.py sectionals page.html > edition.txt
+          tag="sectionals-$(head -1 edition.txt)${SECTIONALS:+-trial}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -n "$SECTIONALS" ] || ! grep -qsF "$(printf '\t%s\t' "$tag")" catalog.tsv; then echo "new=yes" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Get the FAA's files and make the chart files
+        if: steps.edition.outputs.new
+        run: |
+          pip install --quiet -r tools/requirements.txt
+          make_one() {
+            set -e
+            zip="$(basename "$1")"
+            curl -fsS --retry 5 -m 900 -o "$zip" "$1"
+            python3 tools/sectionals.py --out packs "$zip"
+            rm "$zip"
+          }
+          export -f make_one
+          tail -n +2 edition.txt | grep -E "/(${SECTIONALS:-.*})\.zip$" | xargs -P 2 -I {} bash -c 'make_one "$1"' _ {}
+
+      - name: Put them in a release
+        if: steps.edition.outputs.new
+        run: tools/release.sh "${{ steps.edition.outputs.tag }}" "Sectionals, FAA edition $(head -1 edition.txt)"
+
+      - name: Tell the plugin about them
+        if: steps.edition.outputs.new && !env.SECTIONALS
+        run: tools/publish_catalog.sh "${{ steps.edition.outputs.tag }}"
+
